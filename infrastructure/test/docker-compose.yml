@@ -1,0 +1,270 @@
+# =============================================================================
+#  docker-compose.yml
+#
+#  Services
+#  ────────
+#  primarystorage       MinIO   S3-compatible object store  → bucket: originals
+#  primarystorage-init  mc      one-shot MinIO bootstrapper (exits after setup)
+#  backupstorage        Garage  S3-compatible object store  → bucket: previews
+#  index                MariaDB relational store            → schema: imagesrv
+#
+#  Quick start
+#  ───────────
+#  1. Copy .env.example → .env and review secrets.
+#  2. docker compose up -d
+#
+#  Requires Docker Engine ≥ 23 / Docker Desktop ≥ 4.18 for the inline
+#  `configs.content` feature.
+# =============================================================================
+
+services:
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 1.  PRIMARY STORAGE  –  MinIO  (S3-compatible)
+  #
+  #     S3 API  : http://localhost:9000
+  #     Console : http://localhost:9001  (browser UI)
+  #     Bucket  : originals
+  #
+  #     Application credentials (set via .env):
+  #       Access-key : MINIO_SVC_ACCESS_KEY  (default: imagesrv-access-key)
+  #       Secret-key : MINIO_SVC_SECRET_KEY  (default: imagesrvS3cret2024!!)
+  # ───────────────────────────────────────────────────────────────────────────
+  primarystorage:
+    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+    container_name: primarystorage
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER:     "${MINIO_ROOT_USER:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-MinioAdmin#2024}"
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Web console
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # One-shot bootstrapper – creates the bucket + a dedicated service account,
+  # then exits cleanly.  Depends on primarystorage being healthy first.
+  primarystorage-init:
+    image: minio/mc:latest
+    container_name: primarystorage-init
+    restart: "no"
+    depends_on:
+      primarystorage:
+        condition: service_healthy
+    environment:
+      MC_ROOT_USER:      "${MINIO_ROOT_USER:-minioadmin}"
+      MC_ROOT_PASSWORD:  "${MINIO_ROOT_PASSWORD:-MinioAdmin#2024}"
+      MC_SVC_ACCESS_KEY: "${MINIO_SVC_ACCESS_KEY:-imagesrv-access-key}"
+      MC_SVC_SECRET_KEY: "${MINIO_SVC_SECRET_KEY:-imagesrvS3cret2024!!}"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        echo "==> Configuring MinIO alias…"
+        mc alias set primary http://primarystorage:9000 \
+          "$$MC_ROOT_USER" "$$MC_ROOT_PASSWORD"
+
+        echo "==> Creating bucket 'originals'…"
+        mc mb --ignore-existing primary/originals
+
+        echo "==> Adding service account '$$MC_SVC_ACCESS_KEY'…"
+        mc admin user add primary \
+          "$$MC_SVC_ACCESS_KEY" "$$MC_SVC_SECRET_KEY"
+
+        echo "==> Attaching readwrite policy…"
+        mc admin policy attach primary readwrite \
+          --user "$$MC_SVC_ACCESS_KEY"
+
+        echo "✓  MinIO: bucket 'originals' ready."
+
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 2.  BACKUP STORAGE  –  Garage  (S3-compatible, distributed)
+  #
+  #     S3 API   : http://localhost:3900
+  #     Admin API: http://localhost:3903
+  #     Bucket   : previews
+  #
+  #     Application credentials (set via .env):
+  #       Access-key ID : GARAGE_ACCESS_KEY_ID     (default: GKimagesrv00000000000000001)
+  #       Secret key    : GARAGE_SECRET_ACCESS_KEY  (default: see .env.example)
+  #
+  #  Notes on single-node Garage setup
+  #  ───────────────────────────────────
+  #  Garage requires an explicit "layout" step before it stores any data.
+  #  The entrypoint script below:
+  #    1. Starts the Garage daemon in the background.
+  #    2. Waits for the admin HTTP API to become reachable.
+  #    3. Assigns the single node to zone dc1 with 1 GB logical capacity.
+  #    4. Applies the layout (version 1).
+  #    5. Creates the 'previews' bucket.
+  #    6. Imports a deterministic access-key/secret pair via `garage key import`.
+  #    7. Grants read + write + owner on the bucket to that key.
+  #    8. Waits on the daemon PID (keeps the container alive).
+  #
+  #  Access-key format: 8–28 alphanumeric characters.
+  #  Secret-key format: 40 alphanumeric characters (exactly).
+  # ───────────────────────────────────────────────────────────────────────────
+  backupstorage:
+    image: dxflrs/garage:v1.0.1
+    container_name: backupstorage
+    restart: unless-stopped
+    environment:
+      GARAGE_ACCESS_KEY_ID:     "${GARAGE_ACCESS_KEY_ID:-GKimagesrv00000000000000001}"
+      # Must be exactly 40 alphanumeric characters for `garage key import`
+      GARAGE_SECRET_ACCESS_KEY: "${GARAGE_SECRET_ACCESS_KEY:-garageSecretKey0000000000000000000000001}"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+
+        echo "==> Starting Garage daemon in background…"
+        /garage server &
+        GPID=$!
+
+        # Poll the admin HTTP API until Garage is fully initialised
+        echo "==> Waiting for Garage admin API…"
+        until wget -qO- http://127.0.0.1:3903/health >/dev/null 2>&1; do
+          echo "    … not ready yet, sleeping 2 s"
+          sleep 2
+        done
+        # Brief grace period for internal cluster stabilisation
+        sleep 3
+
+        echo "==> Applying cluster layout (single node, zone dc1, 1 GB)…"
+        # Retrieve the abbreviated node ID (first token from `garage node id`)
+        NODE_ID=$(/garage node id | awk '{print $1}')
+        /garage layout assign -z dc1 -c 1G "$NODE_ID"
+        /garage layout apply --version 1
+
+        echo "==> Creating bucket 'previews'…"
+        /garage bucket create previews \
+          && echo "    bucket 'previews' created." \
+          || echo "    bucket 'previews' already exists, continuing."
+
+        echo "==> Importing access key '$$GARAGE_ACCESS_KEY_ID'…"
+        # `garage key import -n <name> <key_id> <secret>` creates a key with
+        # known, static credentials so applications can be pre-configured.
+        /garage key import -n backupstorage-key \
+          "$$GARAGE_ACCESS_KEY_ID" "$$GARAGE_SECRET_ACCESS_KEY" \
+          && echo "    key imported." \
+          || echo "    key already exists, continuing."
+
+        echo "==> Granting read/write/owner on 'previews' to the key…"
+        /garage bucket allow \
+          --read --write --owner \
+          previews \
+          --key "$$GARAGE_ACCESS_KEY_ID"
+
+        echo "✓  Garage: bucket 'previews' ready."
+
+        # Hand control back to the daemon – keeps the container running
+        wait "$GPID"
+    volumes:
+      - garage_meta:/var/lib/garage/meta
+      - garage_data:/var/lib/garage/data
+    # garage.toml is provided as an inline Docker Compose config below.
+    configs:
+      - source: garage_toml
+        target: /etc/garage.toml
+    ports:
+      - "3900:3900"   # S3 API
+      - "3903:3903"   # Admin API
+    healthcheck:
+      # The /health endpoint returns HTTP 200 once the cluster is operational.
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3903/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 45s
+
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 3.  INDEX  –  MariaDB
+  #
+  #     Host   : localhost:3306
+  #     Schema : imagesrv
+  #     User   : imagesrv  /  welcome123
+  #
+  #  The official MariaDB image automatically:
+  #    • Creates the database specified by MARIADB_DATABASE.
+  #    • Creates the user specified by MARIADB_USER with MARIADB_PASSWORD.
+  #    • Executes:  GRANT ALL PRIVILEGES ON `imagesrv`.* TO 'imagesrv'@'%';
+  #
+  #  Drop any *.sql / *.sql.gz files into ./init-sql/ to run extra DDL/DML
+  #  on first initialisation (the volume mount is optional – remove if unused).
+  # ───────────────────────────────────────────────────────────────────────────
+  index:
+    image: mariadb:11
+    container_name: index
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: "${MARIADB_ROOT_PASSWORD:-RootPassword#2024}"
+      MARIADB_DATABASE:      imagesrv
+      MARIADB_USER:          imagesrv
+      MARIADB_PASSWORD:      welcome123
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      # Optional: place *.sql seed files here for first-run initialisation
+      # - ./init-sql:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "3306:3306"
+    healthcheck:
+      # healthcheck.sh is bundled in the official MariaDB image
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+
+# =============================================================================
+#  Named volumes
+# =============================================================================
+volumes:
+  minio_data:
+    driver: local
+  garage_meta:
+    driver: local
+  garage_data:
+    driver: local
+  mariadb_data:
+    driver: local
+
+
+# =============================================================================
+#  Inline configs  (Docker Compose ≥ 2.18 / Compose Specification)
+# =============================================================================
+configs:
+
+  # Garage configuration file – mounted read-only at /etc/garage.toml.
+  garage_toml:
+    content: |
+      # Garage single-node configuration
+      # See: https://garagehq.deuxfleurs.fr/documentation/reference-manual/configuration/
+
+      metadata_dir       = "/var/lib/garage/meta"
+      data_dir           = "/var/lib/garage/data"
+      db_engine          = "lmdb"
+      replication_factor = 1
+
+      [rpc]
+      # Change this secret in production – any 64-char hex string works.
+      secret    = "b1aac3b2d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2"
+      bind_addr = "[::]:3901"
+
+      [s3_api]
+      bind_addr   = "[::]:3900"
+      s3_region   = "garage"
+      root_domain = ".s3.garage.localhost"
+
+      [admin]
+      bind_addr = "[::]:3903"
